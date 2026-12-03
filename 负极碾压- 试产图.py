@@ -73,6 +73,27 @@ def filter_6sigma(
     return clean_df, removed_df
 
 
+def apply_y_axis(
+    fig: go.Figure,
+    y_min: float | None,
+    y_max: float | None,
+    dtick: float = 0.0,
+) -> go.Figure:
+    """应用纵坐标范围与刻度间隔"""
+    yaxis_kwargs: dict = {}
+    if y_min is not None and y_max is not None:
+        if y_min >= y_max:
+            st.warning("注意：纵坐标下限大于或等于上限，已自动回退为默认范围。")
+        else:
+            yaxis_kwargs["range"] = [float(y_min), float(y_max)]
+            yaxis_kwargs["autorange"] = False
+    if dtick and dtick > 0:
+        yaxis_kwargs["dtick"] = float(dtick)
+    if yaxis_kwargs:
+        fig.update_yaxes(**yaxis_kwargs)
+    return fig
+
+
 # ---------------- 侧边栏配置 ----------------
 st.sidebar.header("1. 上传数据与筛选设置")
 uploaded_file = st.sidebar.file_uploader(
@@ -135,6 +156,10 @@ clean_df, removed_df = filter_6sigma(
 )
 clean_df = clean_df.reset_index(drop=True)
 
+if len(clean_df) < 2:
+    st.error("剔除后剩余有效数据不足 2 行，无法绘图，请调整筛选条件。")
+    st.stop()
+
 # 规格上下限与目标值自动读取（取众数，允许手动微调）
 default_usl = float(clean_df["规格上限"].mode().iloc[0]) if "规格上限" in clean_df.columns and not clean_df["规格上限"].dropna().empty else 66.0
 default_lsl = float(clean_df["规格下限"].mode().iloc[0]) if "规格下限" in clean_df.columns and not clean_df["规格下限"].dropna().empty else 63.0
@@ -144,6 +169,71 @@ st.sidebar.subheader("3. 规格限设置 (USL / LSL)")
 usl = st.sidebar.number_input("规格上限 (USL)", value=default_usl, step=0.1, format="%.3f")
 lsl = st.sidebar.number_input("规格下限 (LSL)", value=default_lsl, step=0.1, format="%.3f")
 target_val = st.sidebar.number_input("目标值 / 紫线参考线", value=default_target, step=0.1, format="%.3f")
+
+# 计算各图默认纵坐标范围，供手动调节参考
+zone_all_vals = clean_df[zone_cols].to_numpy(dtype=float).ravel()
+zone_all_vals = zone_all_vals[~np.isnan(zone_all_vals)]
+default_thick_min = float(np.floor(min(float(np.min(zone_all_vals)), lsl) - 0.5)) if len(zone_all_vals) > 0 else lsl - 2.0
+default_thick_max = float(np.ceil(max(float(np.max(zone_all_vals)), usl) + 0.5)) if len(zone_all_vals) > 0 else usl + 2.0
+
+row_means_pre = clean_df[zone_cols].mean(axis=1).dropna()
+counts_pre, _ = np.histogram(row_means_pre, bins="auto")
+default_freq_max = float(np.ceil(max(int(counts_pre.max()) if len(counts_pre) > 0 else 10, 5) * 1.15))
+
+st.sidebar.subheader("4. 图像纵坐标 (Y 轴) 调节")
+y_mode = st.sidebar.radio(
+    "纵坐标调节方式",
+    options=["auto", "unified", "per_chart"],
+    format_func=lambda x: {
+        "auto": "自动适应",
+        "unified": "统一手动设置（图 1 & 图 3 厚度轴）",
+        "per_chart": "各图独立设置",
+    }[x],
+)
+
+preset = st.sidebar.selectbox(
+    "厚度纵坐标快捷预设（适用于手动模式）",
+    options=["保持当前输入", "常规区间 (57 ~ 68)", "规格附近放大 (62 ~ 67)"],
+)
+if preset == "常规区间 (57 ~ 68)":
+    preset_min, preset_max = 57.0, 68.0
+elif preset == "规格附近放大 (62 ~ 67)":
+    preset_min, preset_max = 62.0, 67.0
+else:
+    preset_min, preset_max = default_thick_min, default_thick_max
+
+y1_min = y1_max = None
+y2_min = y2_max = None
+y3_min = y3_max = None
+dtick_thick = 0.0
+dtick_freq = 0.0
+
+if y_mode == "unified":
+    u_col1, u_col2 = st.sidebar.columns(2)
+    y1_min = u_col1.number_input("统一 Y 轴下限", value=float(preset_min), step=0.5, format="%.2f", key="u_ymin")
+    y1_max = u_col2.number_input("统一 Y 轴上限", value=float(preset_max), step=0.5, format="%.2f", key="u_ymax")
+    y3_min, y3_max = y1_min, y1_max
+    dtick_thick = st.sidebar.number_input("厚度轴刻度间隔 (0=自动)", min_value=0.0, value=0.0, step=0.5, format="%.2f", key="u_dtick")
+
+elif y_mode == "per_chart":
+    with st.sidebar.expander("图 1（By 序号）Y 轴", expanded=True):
+        c1, c2 = st.columns(2)
+        y1_min = c1.number_input("图1 下限", value=float(preset_min), step=0.5, format="%.2f", key="f1_ymin")
+        y1_max = c2.number_input("图1 上限", value=float(preset_max), step=0.5, format="%.2f", key="f1_ymax")
+        dtick_thick = st.number_input("图1 刻度间隔 (0=自动)", min_value=0.0, value=0.0, step=0.5, format="%.2f", key="f1_dtick")
+
+    with st.sidebar.expander("图 2（过程能力报告频数）Y 轴", expanded=False):
+        c1, c2 = st.columns(2)
+        y2_min = c1.number_input("图2 频数下限", min_value=0.0, value=0.0, step=5.0, format="%.1f", key="f2_ymin")
+        y2_max = c2.number_input("图2 频数上限", min_value=1.0, value=default_freq_max, step=5.0, format="%.1f", key="f2_ymax")
+        dtick_freq = st.number_input("图2 刻度间隔 (0=自动)", min_value=0.0, value=0.0, step=5.0, format="%.1f", key="f2_dtick")
+
+    with st.sidebar.expander("图 3（分区箱线图）Y 轴", expanded=True):
+        c1, c2 = st.columns(2)
+        y3_min = c1.number_input("图3 下限", value=float(preset_min), step=0.5, format="%.2f", key="f3_ymin")
+        y3_max = c2.number_input("图3 上限", value=float(preset_max), step=0.5, format="%.2f", key="f3_ymax")
+        if y_mode == "per_chart" and dtick_thick == 0.0:
+            dtick_thick = st.number_input("图3 刻度间隔 (0=自动)", min_value=0.0, value=0.0, step=0.5, format="%.2f", key="f3_dtick")
 
 # 顶部数据清洗概览
 m1, m2, m3, m4 = st.columns(4)
@@ -157,10 +247,6 @@ with st.expander(f"查看被剔除的 {len(removed_df)} 行异常数据"):
         st.write("当前口径下无超出阈值的异常行。")
     else:
         st.dataframe(removed_df, use_container_width=True)
-
-if len(clean_df) < 2:
-    st.error("剔除后剩余有效数据不足 2 行，无法绘图，请调整筛选条件。")
-    st.stop()
 
 # ==============================================================================
 # 图 1：负极碾压厚度数据 By 序号
@@ -214,6 +300,7 @@ fig1.update_layout(
     hovermode="x unified",
     legend=dict(orientation="h", yanchor="top", y=-0.15, xanchor="center", x=0.5),
 )
+fig1 = apply_y_axis(fig1, y1_min, y1_max, dtick=dtick_thick)
 st.plotly_chart(fig1, use_container_width=True)
 
 # ==============================================================================
@@ -222,13 +309,11 @@ st.plotly_chart(fig1, use_container_width=True)
 st.markdown("---")
 st.subheader("二、 平均值 的过程能力报告")
 
-# 计算每行均值（优先按清洗后的分区列重新计算行均值，若无则取原平均值列）
 row_means = clean_df[zone_cols].mean(axis=1).dropna()
 n_samples = len(row_means)
 sample_mean = float(row_means.mean())
 std_overall = float(row_means.std(ddof=1))
 
-# 组内标准差估计（基于子组标准差 S-bar / c4）
 sub_stds = []
 c4_list = []
 for _, r in clean_df[zone_cols].iterrows():
@@ -242,23 +327,19 @@ if sub_stds:
     c4_avg = float(np.mean(c4_list))
     std_within = s_bar / c4_avg
 else:
-    # 退化为移动极差 MR-bar / d2
     mr = np.abs(np.diff(row_means.to_numpy()))
     std_within = float(np.mean(mr) / 1.128) if len(mr) > 0 else std_overall
 
-# 整体能力指数 (Pp, PPL, PPU, Ppk)
 pp = (usl - lsl) / (6.0 * std_overall) if std_overall > 0 else np.nan
 ppl = (sample_mean - lsl) / (3.0 * std_overall) if std_overall > 0 else np.nan
 ppu = (usl - sample_mean) / (3.0 * std_overall) if std_overall > 0 else np.nan
 ppk = min(ppl, ppu)
 
-# 潜在（组内）能力指数 (Cp, CPL, CPU, Cpk)
 cp = (usl - lsl) / (6.0 * std_within) if std_within > 0 else np.nan
 cpl = (sample_mean - lsl) / (3.0 * std_within) if std_within > 0 else np.nan
 cpu = (usl - sample_mean) / (3.0 * std_within) if std_within > 0 else np.nan
 cpk = min(cpl, cpu)
 
-# PPM 性能指标
 ppm_obs_low = float((row_means < lsl).mean() * 1e6)
 ppm_obs_high = float((row_means > usl).mean() * 1e6)
 ppm_obs_tot = ppm_obs_low + ppm_obs_high
@@ -363,6 +444,7 @@ with col_mid:
         bargap=0.02,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
     )
+    fig2 = apply_y_axis(fig2, y2_min, y2_max, dtick=dtick_freq)
     st.plotly_chart(fig2, use_container_width=True)
 
 with col_right:
@@ -447,6 +529,7 @@ fig3.update_layout(
     template="plotly_white",
     showlegend=False,
 )
+fig3 = apply_y_axis(fig3, y3_min, y3_max, dtick=dtick_thick)
 st.plotly_chart(fig3, use_container_width=True)
 
 # 提供清洗后数据导出
